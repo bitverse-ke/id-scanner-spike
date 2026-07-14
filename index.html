@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ID Scanner Spike — OpenCV + Tesseract</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 20px;
+      background: #0f172a;
+      color: #e2e8f0;
+    }
+    h1 { color: #38bdf8; margin-bottom: 4px; }
+    .subtitle { color: #94a3b8; margin-top: 0; }
+    h2 { color: #94a3b8; margin-top: 30px; font-size: 14px; text-transform: uppercase; letter-spacing: 1px; }
+    .container { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+    canvas { max-width: 100%; height: auto; background: #1e293b; border: 1px solid #334155; display: block; }
+    pre { background: #1e293b; padding: 12px; border-radius: 6px; overflow-x: auto; font-size: 12px; line-height: 1.5; max-height: 400px; overflow-y: auto; }
+    input[type="file"] { padding: 10px; background: #1e293b; border: 1px solid #334155; border-radius: 6px; color: #e2e8f0; }
+    .controls { margin: 20px 0; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+    select { padding: 8px 12px; background: #1e293b; border: 1px solid #334155; border-radius: 6px; color: #e2e8f0; }
+    label { font-size: 13px; color: #cbd5e1; }
+    .status { padding: 12px 16px; background: #1e293b; border-left: 3px solid #38bdf8; margin: 16px 0; border-radius: 4px; }
+    .status.error { border-left-color: #ef4444; }
+    .status.success { border-left-color: #22c55e; }
+    .status.warning { border-left-color: #f59e0b; }
+    .timing { display: grid; grid-template-columns: 200px 1fr; gap: 4px 12px; padding: 12px; background: #1e293b; border-radius: 6px; }
+    .timing-label { color: #94a3b8; }
+    .timing-value { color: #38bdf8; font-family: 'SF Mono', Monaco, monospace; font-weight: bold; }
+    .timing-value.over { color: #ef4444; }
+    .timing-value.under { color: #22c55e; }
+    .pass { color: #22c55e; }
+    .fail { color: #ef4444; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: bold; }
+    .pill.ok { background: #064e3b; color: #6ee7b7; }
+    .pill.bad { background: #7f1d1d; color: #fca5a5; }
+  </style>
+</head>
+<body>
+  <h1>🪪 ID Scanner Spike</h1>
+  <p class="subtitle">OpenCV.js edge detection → 4-point perspective warp → Tesseract.js OCR. Validates the 4s mobile target and Kenya ID OCR accuracy.</p>
+
+  <div class="controls">
+    <input type="file" id="fileInput" accept="image/*">
+    <label>
+      Tesseract PSM:
+      <select id="psmSelect">
+        <option value="3">3 — Auto</option>
+        <option value="4">4 — Single column</option>
+        <option value="6" selected>6 — Single uniform block</option>
+        <option value="11">11 — Sparse text</option>
+        <option value="12">12 — Sparse + OSD</option>
+      </select>
+    </label>
+    <label>
+      Canny threshold:
+      <select id="cannySelect">
+        <option value="50,150">50 / 150 (sensitive)</option>
+        <option value="75,200" selected>75 / 200 (default)</option>
+        <option value="100,250">100 / 250 (strict)</option>
+      </select>
+    </label>
+  </div>
+
+  <div id="status" class="status">Loading OpenCV.js + Tesseract.js...</div>
+
+  <div class="container">
+    <div>
+      <h2>1. Original</h2>
+      <canvas id="originalCanvas"></canvas>
+    </div>
+    <div>
+      <h2>2. Edges (debug)</h2>
+      <canvas id="edgesCanvas"></canvas>
+    </div>
+    <div>
+      <h2>3. Isolated card (warped → ID-1 85.6×54mm)</h2>
+      <canvas id="warpedCanvas"></canvas>
+    </div>
+    <div>
+      <h2>4. OCR text</h2>
+      <pre id="ocrOutput">Awaiting image...</pre>
+    </div>
+  </div>
+
+  <h2>5. Timings</h2>
+  <div class="timing">
+    <span class="timing-label">Image load:</span><span class="timing-value" id="tLoad">—</span>
+    <span class="timing-label">Edge detection:</span><span class="timing-value" id="tEdge">—</span>
+    <span class="timing-label">Perspective warp:</span><span class="timing-value" id="tWarp">—</span>
+    <span class="timing-label">OCR (Tesseract):</span><span class="timing-value" id="tOcr">—</span>
+    <span class="timing-label">Total pipeline:</span><span class="timing-value" id="tTotal">—</span>
+    <span class="timing-label">Target (mobile):</span><span class="timing-value">4,000 ms</span>
+  </div>
+
+  <h2>6. Diagnostics</h2>
+  <pre id="diagnostics">—</pre>
+
+  <h2>7. Verdict</h2>
+  <div id="verdict" class="status">—</div>
+
+  <!-- OpenCV.js (async, ~10MB, includes WASM) -->
+  <script async src="https://docs.opencv.org/4.x/opencv.js" onload="onOpenCvReady()"></script>
+  <!-- Tesseract.js v5 (UMD, loads workers + WASM lazily) -->
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.0.4/dist/tesseract.min.js"></script>
+
+  <script>
+    // ---------- State ----------
+    let cvReady = false;
+    let tesseractReady = false;
+    const STATUS_THRESHOLD_MS = 4000;
+
+    function onOpenCvReady() {
+      cv['onRuntimeInitialized'] = () => {
+        cvReady = true;
+        checkReady();
+      };
+    }
+
+    function checkReady() {
+      if (typeof Tesseract !== 'undefined') tesseractReady = true;
+      if (cvReady && tesseractReady) {
+        setStatus('OpenCV + Tesseract ready. Select an image to begin.', 'success');
+      } else if (cvReady) {
+        setStatus('OpenCV ready. Tesseract still loading...', 'info');
+      }
+    }
+
+    if (typeof Tesseract !== 'undefined') {
+      tesseractReady = true;
+      checkReady();
+    } else {
+      // Poll for Tesseract (it's loaded sync via <script>, but be safe)
+      const t = setInterval(() => {
+        if (typeof Tesseract !== 'undefined') {
+          tesseractReady = true;
+          checkReady();
+          clearInterval(t);
+        }
+      }, 100);
+    }
+
+    // ---------- DOM refs ----------
+    const fileInput = document.getElementById('fileInput');
+    const psmSelect = document.getElementById('psmSelect');
+    const cannySelect = document.getElementById('cannySelect');
+    const statusEl = document.getElementById('status');
+    const originalCanvas = document.getElementById('originalCanvas');
+    const edgesCanvas = document.getElementById('edgesCanvas');
+    const warpedCanvas = document.getElementById('warpedCanvas');
+    const ocrOutput = document.getElementById('ocrOutput');
+    const diagnosticsEl = document.getElementById('diagnostics');
+    const verdictEl = document.getElementById('verdict');
+    const tLoad = document.getElementById('tLoad');
+    const tEdge = document.getElementById('tEdge');
+    const tWarp = document.getElementById('tWarp');
+    const tOcr = document.getElementById('tOcr');
+    const tTotal = document.getElementById('tTotal');
+
+    function setStatus(msg, type = 'info') {
+      statusEl.textContent = msg;
+      statusEl.className = 'status' + (type !== 'info' ? ' ' + type : '');
+    }
+
+    function setTiming(el, ms) {
+      el.textContent = ms != null ? `${ms.toFixed(0)} ms` : '—';
+      el.classList.remove('over', 'under');
+      if (ms != null) {
+        if (ms > STATUS_THRESHOLD_MS) el.classList.add('over');
+        else el.classList.add('under');
+      }
+    }
+
+    // Order 4 points as TL, TR, BR, BL using the sum/diff trick.
+    function orderPoints(pts) {
+      const sortedBySum = [...pts].sort((a, b) => (a.x + a.y) - (b.x + b.y));
+      const tl = sortedBySum[0];
+      const br = sortedBySum[3];
+      const sortedByDiff = [...pts].sort((a, b) => (a.x - a.y) - (b.x - b.y));
+      const tr = sortedByDiff[3];
+      const bl = sortedByDiff[0];
+      return [tl, tr, br, bl];
+    }
+
+    // ---------- Main pipeline ----------
+    fileInput.addEventListener('change', async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+
+      if (!cvReady) {
+        setStatus('OpenCV.js still loading. Try again in a moment.', 'error');
+        return;
+      }
+      if (!tesseractReady) {
+        setStatus('Tesseract.js still loading. Try again in a moment.', 'error');
+        return;
+      }
+
+      // Reset UI
+      ocrOutput.textContent = 'Running...';
+      diagnosticsEl.textContent = '—';
+      verdictEl.textContent = '—';
+      verdictEl.className = 'status';
+      setTiming(tLoad, null);
+      setTiming(tEdge, null);
+      setTiming(tWarp, null);
+      setTiming(tOcr, null);
+      setTiming(tTotal, null);
+
+      const totalStart = performance.now();
+
+      // 1. Load image into original canvas
+      const loadStart = performance.now();
+      const img = new Image();
+      img.src = URL.createObjectURL(file);
+      await new Promise((resolve, reject) => {
+        img.onload = resolve;
+        img.onerror = () => reject(new Error('Image failed to load'));
+      });
+      originalCanvas.width = img.width;
+      originalCanvas.height = img.height;
+      const ctx = originalCanvas.getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      const loadMs = performance.now() - loadStart;
+      setTiming(tLoad, loadMs);
+
+      setStatus('Image loaded. Detecting edges...', 'info');
+
+      // 2. Edge detection + contour finding
+      const edgeStart = performance.now();
+      const src = cv.imread(originalCanvas);
+      const gray = new cv.Mat();
+      cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+      const blurred = new cv.Mat();
+      cv.GaussianBlur(gray, blurred, new cv.Size(5, 5), 0);
+
+      const [cannyLow, cannyHigh] = cannySelect.value.split(',').map(Number);
+      const edged = new cv.Mat();
+      cv.Canny(blurred, edged, cannyLow, cannyHigh);
+
+      // Show edges debug view
+      edgesCanvas.width = edged.cols;
+      edgesCanvas.height = edged.rows;
+      cv.imshow(edgesCanvas, edged);
+
+      const contours = new cv.MatVector();
+      const hierarchy = new cv.Mat();
+      cv.findContours(edged, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+
+      // Find largest 4-point contour with significant area
+      let cardApprox = null;
+      let maxArea = 0;
+      const allQuadAreas = [];
+      for (let i = 0; i < contours.size(); i++) {
+        const cnt = contours.get(i);
+        const peri = cv.arcLength(cnt, true);
+        const approx = new cv.Mat();
+        cv.approxPolyDP(cnt, approx, 0.02 * peri, true);
+        if (approx.rows === 4) {
+          const area = cv.contourArea(approx);
+          allQuadAreas.push(area);
+          if (area > maxArea) {
+            maxArea = area;
+            if (cardApprox) cardApprox.delete();
+            cardApprox = approx.clone();
+          }
+        }
+        approx.delete();
+      }
+      const edgeMs = performance.now() - edgeStart;
+      setTiming(tEdge, edgeMs);
+
+      const diag = {
+        image: { w: img.width, h: img.height, file: file.name, size: `${(file.size / 1024).toFixed(0)} KB` },
+        canny: { low: cannyLow, high: cannyHigh },
+        contours: contours.size(),
+        fourPointContours: allQuadAreas.length,
+        fourPointAreas: allQuadAreas.map(a => Math.round(a)),
+        maxQuadArea: Math.round(maxArea),
+        maxQuadAreaPct: ((maxArea / (img.width * img.height)) * 100).toFixed(1) + '%',
+      };
+
+      // 3. Perspective warp
+      const warpStart = performance.now();
+      let warpedMat = null;
+      let usedFallback = false;
+
+      const minAreaPct = 0.10;  // Contour must be >10% of image area
+      if (cardApprox && maxArea > img.width * img.height * minAreaPct) {
+        const pts = [];
+        for (let i = 0; i < 4; i++) {
+          pts.push({
+            x: cardApprox.data32S[i * 2],
+            y: cardApprox.data32S[i * 2 + 1]
+          });
+        }
+        const ordered = orderPoints(pts);
+
+        // ID-1: 85.6 × 54 mm → 1.585:1 aspect. 856×540 px ≈ 300 DPI.
+        const w = 856;
+        const h = 540;
+
+        const srcCoords = cv.matFromArray(4, 1, cv.CV_32FC2, [
+          ordered[0].x, ordered[0].y,
+          ordered[1].x, ordered[1].y,
+          ordered[2].x, ordered[2].y,
+          ordered[3].x, ordered[3].y
+        ]);
+        const dstCoords = cv.matFromArray(4, 1, cv.CV_32FC2, [
+          0, 0,   w, 0,   w, h,   0, h
+        ]);
+        const M = cv.getPerspectiveTransform(srcCoords, dstCoords);
+        warpedMat = new cv.Mat();
+        cv.warpPerspective(src, warpedMat, M, new cv.Size(w, h));
+
+        warpedCanvas.width = w;
+        warpedCanvas.height = h;
+        cv.imshow(warpedCanvas, warpedMat);
+
+        diag.cardPoints = ordered;
+        diag.warpedSize = { w, h };
+        diag.warpedAspect = (w / h).toFixed(3) + ' (target 1.585)';
+
+        M.delete();
+        srcCoords.delete();
+        dstCoords.delete();
+        setStatus('Card isolated. Running OCR...', 'success');
+      } else {
+        // Fallback per PRD §3.2: save raw captured image frame
+        usedFallback = true;
+        warpedCanvas.width = img.width;
+        warpedCanvas.height = img.height;
+        ctx.drawImage(img, 0, 0);
+        diag.fallback = `No 4-point contour with >${minAreaPct * 100}% area. Using raw image.`;
+        setStatus(diag.fallback, 'warning');
+      }
+
+      const warpMs = performance.now() - warpStart;
+      setTiming(tWarp, warpMs);
+
+      // Cleanup OpenCV Mats
+      src.delete();
+      gray.delete();
+      blurred.delete();
+      edged.delete();
+      contours.delete();
+      hierarchy.delete();
+      if (cardApprox) cardApprox.delete();
+
+      // 4. OCR
+      const ocrStart = performance.now();
+      setStatus('Running OCR (Tesseract)...', 'info');
+
+      let ocrResult = null;
+      try {
+        const worker = await Tesseract.createWorker('eng', 1, {
+          logger: m => {
+            if (m.status === 'recognizing text' && typeof m.progress === 'number') {
+              setStatus(`OCR: ${(m.progress * 100).toFixed(0)}%`, 'info');
+            }
+          },
+        });
+        const psm = psmSelect.value;
+        await worker.setParameters({
+          tessedit_pageseg_mode: psm,
+        });
+        const { data } = await worker.recognize(warpedCanvas);
+        await worker.terminate();
+
+        ocrResult = data;
+        const ocrMs = performance.now() - ocrStart;
+        setTiming(tOcr, ocrMs);
+
+        ocrOutput.textContent = data.text || '(no text detected)';
+        diag.ocr = {
+          confidence: data.confidence?.toFixed(1) + '%',
+          psm,
+          lines: data.lines?.length || 0,
+          words: data.words?.length || 0,
+          chars: data.text?.length || 0,
+        };
+
+        const totalMs = performance.now() - totalStart;
+        setTiming(tTotal, totalMs);
+        diag.totalMs = Math.round(totalMs);
+
+        // Verdict
+        const underTarget = totalMs < STATUS_THRESHOLD_MS;
+        const highConfidence = (data.confidence || 0) >= 70;
+        const cardDetected = !usedFallback;
+        const lines = [
+          `<span class="pill ${underTarget ? 'ok' : 'bad'}">${underTarget ? 'PASS' : 'FAIL'}</span> Total: ${totalMs.toFixed(0)}ms ${underTarget ? '<' : '>'} 4000ms target`,
+          `<span class="pill ${cardDetected ? 'ok' : 'bad'}">${cardDetected ? 'PASS' : 'FAIL'}</span> Card contour detection`,
+          `<span class="pill ${highConfidence ? 'ok' : 'bad'}">${highConfidence ? 'PASS' : 'FAIL'}</span> OCR confidence: ${data.confidence?.toFixed(1)}% ${highConfidence ? '≥' : '<'} 70%`,
+        ];
+        verdictEl.innerHTML = lines.join('<br>');
+        verdictEl.className = 'status ' + (underTarget && highConfidence && cardDetected ? 'success' : 'warning');
+
+        setStatus(`Done. ${totalMs.toFixed(0)}ms total. Confidence: ${data.confidence?.toFixed(1)}%.`, underTarget ? 'success' : 'warning');
+      } catch (err) {
+        setStatus('OCR failed: ' + err.message, 'error');
+        console.error(err);
+        verdictEl.textContent = 'OCR failed: ' + err.message;
+        verdictEl.className = 'status error';
+      }
+
+      if (warpedMat) warpedMat.delete();
+      diagnosticsEl.textContent = JSON.stringify(diag, null, 2);
+    });
+  </script>
+</body>
+</html>
