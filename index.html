@@ -3,8 +3,16 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>ID Scanner Spike v3 — HSV card detect + light preprocess + Tesseract</title>
+  <title>ID Scanner Spike v3.2 — HSV card detect + light preprocess + Tesseract</title>
   <style>
+    .version-banner {
+      position: fixed; top: 0; left: 0; right: 0; z-index: 9999;
+      background: #f59e0b; color: #1e293b; padding: 6px 12px;
+      font-family: monospace; font-size: 12px; font-weight: bold;
+      text-align: center; border-bottom: 2px solid #1e293b;
+    }
+    .version-banner.ready { background: #22c55e; }
+    body { margin-top: 32px; }
     body {
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
       max-width: 1200px;
