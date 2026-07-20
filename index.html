@@ -4,6 +4,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ID Scanner Spike v3.2 — HSV card detect + light preprocess + Tesseract</title>
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+  <link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
   <style>
     .version-banner {
       position: fixed; top: 0; left: 0; right: 0; z-index: 9999;
@@ -12,6 +14,19 @@
       text-align: center; border-bottom: 2px solid #1e293b;
     }
     .version-banner.ready { background: #22c55e; }
+    .version-banner.error { background: #ef4444; color: white; }
+    .stuck-panel {
+      position: fixed; bottom: 20px; right: 20px; z-index: 9999;
+      background: #1e293b; border: 2px solid #ef4444; border-radius: 8px;
+      padding: 16px; max-width: 360px; font-size: 13px; color: #e2e8f0;
+      box-shadow: 0 4px 20px rgba(0,0,0,0.5);
+    }
+    .stuck-panel h4 { margin: 0 0 8px; color: #ef4444; font-size: 14px; }
+    .stuck-panel pre { margin: 4px 0; padding: 4px 8px; background: #0f172a; border-radius: 4px; font-size: 11px; }
+    .stuck-panel button {
+      margin-top: 8px; padding: 8px 12px; background: #38bdf8; color: #0f172a;
+      border: none; border-radius: 4px; font-weight: bold; cursor: pointer; font-size: 12px;
+    }
     body { margin-top: 32px; }
     body {
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
@@ -61,6 +76,8 @@
   </style>
 </head>
 <body>
+  <div class="version-banner" id="versionBanner">Spike v3.2 — loading libraries…</div>
+
   <h1>🪪 ID Scanner Spike v3</h1>
   <p class="subtitle">
     <b>HSV color mask</b> → bounding-rect crop → <b>grayscale + bilateral</b> (no threshold) → <b>2× upscale</b> → Tesseract OCR (PSM 11).
@@ -118,19 +135,48 @@
     <pre id="diagnostics">—</pre>
   </details>
 
-  <script async src="https://docs.opencv.org/4.x/opencv.js"
-          onload="cvReady = true; checkReady();"
-          onerror="setStatus('OpenCV.js FAILED to load from docs.opencv.org. Check network or ad-blocker.', 'error');"></script>
-  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <!-- OpenCV.js (~10 MB WASM blob) — jsdelivr CDN, async + high priority -->
+  <script async fetchpriority="high"
+          src="https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js"
+          onload="cvReady = true; console.log('[spike] OpenCV.js loaded'); checkReady();"
+          onerror="onLoadError('OpenCV.js', this.src)"></script>
+
+  <!-- Tesseract.js (small, async, polled) -->
+  <script async
+          src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"
+          onload="tesseractReady = true; console.log('[spike] Tesseract.js loaded'); checkReady();"
+          onerror="onLoadError('Tesseract.js', this.src)"></script>
+
   <script>
     const STATUS_THRESHOLD_MS = 4000;
-    // NOTE: must be `var`, not `let` — let creates script-scoped bindings that the
-    // async OpenCV onload can't update. var makes them window globals, so
-    // `window.cvReady = true` and `cvReady = true` both refer to the same binding.
     var cvReady = false, tesseractReady = false;
     var cvLoadStartedAt = performance.now();
+    var loadErrors = [];
+
+    function onLoadError(name, url) {
+      loadErrors.push({ name, url, at: ((performance.now() - cvLoadStartedAt)/1000).toFixed(1) + 's' });
+      console.error(`[spike] ${name} FAILED to load from`, url);
+      setStatus(`${name} FAILED to load from CDN. See console / stuck panel for details.`, 'error');
+      const banner = document.getElementById('versionBanner');
+      banner.classList.add('error');
+      banner.textContent = `Spike v3.2 — ${name} FAILED`;
+    }
+
+    function updateBanner() {
+      const banner = document.getElementById('versionBanner');
+      if (loadErrors.length) return; // already in error state
+      if (cvReady && tesseractReady) {
+        banner.classList.add('ready');
+        banner.textContent = `Spike v3.2 — ready in ${((performance.now()-cvLoadStartedAt)/1000).toFixed(1)}s ✓`;
+      } else if (cvReady) {
+        banner.textContent = `Spike v3.2 — OpenCV loaded, Tesseract loading…`;
+      } else if (tesseractReady) {
+        banner.textContent = `Spike v3.2 — Tesseract loaded, OpenCV loading (~10MB)…`;
+      }
+    }
 
     function checkReady() {
+      updateBanner();
       const elapsed = ((performance.now() - cvLoadStartedAt) / 1000).toFixed(1);
       if (cvReady && tesseractReady) {
         setStatus(`OpenCV + Tesseract ready (loaded in ${elapsed}s). Select an image to begin.`, 'success');
@@ -141,14 +187,28 @@
       }
     }
     if (typeof Tesseract !== 'undefined') { tesseractReady = true; checkReady(); }
+
+    // Stuck-diagnostic: if loading takes >25s, show what's happening + retry button
     setTimeout(() => {
-      if (!tesseractReady) setStatus('Tesseract.js FAILED to load from jsdelivr. Check network or ad-blocker.', 'error');
-    }, 15000);
-    else {
-      const t = setInterval(() => {
-        if (typeof Tesseract !== 'undefined') { tesseractReady = true; checkReady(); clearInterval(t); }
-      }, 100);
-    }
+      if (cvReady && tesseractReady) return;
+      const panel = document.createElement('div');
+      panel.className = 'stuck-panel';
+      panel.innerHTML = `
+        <h4>⚠ Still loading after 25s</h4>
+        <pre>OpenCV.js: ${cvReady ? '✓ loaded' : '✗ still loading'}</pre>
+        <pre>Tesseract.js: ${tesseractReady ? '✓ loaded' : '✗ still loading'}</pre>
+        <pre>Network errors: ${loadErrors.length}</pre>
+        ${loadErrors.length ? '<pre>' + loadErrors.map(e => `${e.name} @ ${e.at}`).join('\n') + '</pre>' : ''}
+        <p style="margin: 8px 0 4px; font-size: 12px; color: #94a3b8;">Try:</p>
+        <ul style="margin: 4px 0; padding-left: 18px; font-size: 12px; color: #cbd5e1;">
+          <li>Check WiFi / mobile data</li>
+          <li>Disable ad-blocker if active</li>
+          <li>Tap reload button below</li>
+        </ul>
+        <button onclick="location.reload(true)">Reload page</button>
+      `;
+      document.body.appendChild(panel);
+    }, 25000);
 
     // DOM refs
     const fileInput   = document.getElementById('fileInput');
