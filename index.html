@@ -110,20 +110,32 @@
     <pre id="diagnostics">—</pre>
   </details>
 
-  <script async src="https://docs.opencv.org/4.x/opencv.js" onload="window.cvReady = true; checkReady();"></script>
+  <script async src="https://docs.opencv.org/4.x/opencv.js"
+          onload="cvReady = true; checkReady();"
+          onerror="setStatus('OpenCV.js FAILED to load from docs.opencv.org. Check network or ad-blocker.', 'error');"></script>
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
   <script>
     const STATUS_THRESHOLD_MS = 4000;
-    let cvReady = false, tesseractReady = false;
+    // NOTE: must be `var`, not `let` — let creates script-scoped bindings that the
+    // async OpenCV onload can't update. var makes them window globals, so
+    // `window.cvReady = true` and `cvReady = true` both refer to the same binding.
+    var cvReady = false, tesseractReady = false;
+    var cvLoadStartedAt = performance.now();
 
     function checkReady() {
+      const elapsed = ((performance.now() - cvLoadStartedAt) / 1000).toFixed(1);
       if (cvReady && tesseractReady) {
-        setStatus('OpenCV + Tesseract ready. Select an image to begin.', 'success');
+        setStatus(`OpenCV + Tesseract ready (loaded in ${elapsed}s). Select an image to begin.`, 'success');
       } else if (cvReady) {
-        setStatus('OpenCV ready. Tesseract still loading…', 'info');
+        setStatus(`OpenCV ready (${elapsed}s). Tesseract still loading…`, 'info');
+      } else if (tesseractReady) {
+        setStatus(`Tesseract ready (${elapsed}s). OpenCV still loading (large WASM blob, may take 10–30s on first visit)…`, 'info');
       }
     }
     if (typeof Tesseract !== 'undefined') { tesseractReady = true; checkReady(); }
+    setTimeout(() => {
+      if (!tesseractReady) setStatus('Tesseract.js FAILED to load from jsdelivr. Check network or ad-blocker.', 'error');
+    }, 15000);
     else {
       const t = setInterval(() => {
         if (typeof Tesseract !== 'undefined') { tesseractReady = true; checkReady(); clearInterval(t); }
