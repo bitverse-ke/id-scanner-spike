@@ -188,6 +188,81 @@
     }
     if (typeof Tesseract !== 'undefined') { tesseractReady = true; checkReady(); }
 
+    // ---------- Tesseract worker pre-init (saves user time during upload) ----------
+    var tesseractWorker = null;
+    var tesseractWorkerReady = false;
+    var tesseractWorkerInitMs = null;
+    var tesseractWorkerError = null;
+
+    function tesseractStageLabel(m) {
+      // Tesseract.js v5 emits these status events; map to user-friendly text
+      const labels = {
+        'loading tesseract core':         '📥 Loading Tesseract core (WASM)',
+        'initializing tesseract':         '⚙️  Initializing Tesseract',
+        'loading language traineddata':   '📥 Downloading eng.traineddata (~3 MB)',
+        'loaded language traineddata':    '✓ Language data loaded',
+        'initializing api':               '⚙️  Initializing API',
+        'initialized api':                '✓ API ready',
+        'recognizing text':               `🔍 Recognizing text ${Math.round((m.progress||0)*100)}%`,
+        'loading image':                  '🖼️  Loading image into worker',
+      };
+      return labels[m.status] || m.status;
+    }
+
+    async function initTesseractWorker() {
+      if (tesseractWorkerReady || tesseractWorkerError) return;
+      const initStart = performance.now();
+      setStatus('Initializing Tesseract worker (one-time, downloads ~6 MB)…', 'info');
+      try {
+        tesseractWorker = await Tesseract.createWorker('eng', 1, {
+          logger: m => {
+            const label = tesseractStageLabel(m);
+            // During init, prefix "OCR setup:"; during recognize (after init), no prefix
+            const prefix = tesseractWorkerReady ? '' : 'OCR setup: ';
+            setStatus(prefix + label, 'info');
+            console.log('[tesseract]', m.status, m.progress || '');
+          },
+        });
+        tesseractWorkerReady = true;
+        tesseractWorkerInitMs = Math.round(performance.now() - initStart);
+        setStatus(`OCR worker ready (init took ${(tesseractWorkerInitMs/1000).toFixed(1)}s). Select an image to begin.`, 'success');
+        console.log('[spike] Tesseract worker ready in', tesseractWorkerInitMs, 'ms');
+      } catch (err) {
+        tesseractWorkerError = err.message;
+        setStatus('Tesseract worker FAILED to init: ' + err.message, 'error');
+        console.error('[spike] Tesseract worker init failed:', err);
+      }
+    }
+
+    function waitForTesseractWorker() {
+      // If init is in-flight, wait for it. If it failed or worker is broken, retry.
+      return new Promise((resolve, reject) => {
+        const check = () => {
+          if (tesseractWorkerReady) return resolve(tesseractWorker);
+          if (tesseractWorkerError || tesseractWorker) {
+            // Worker exists but is broken (was reset on previous error) or init failed
+            tesseractWorkerError = null;
+            // Note: if worker exists but broken, we leave it; new init will overwrite
+            initTesseractWorker().then(check);
+            return;
+          }
+          setTimeout(check, 100);
+        };
+        check();
+      });
+    }
+
+    // Kick off pre-init as soon as libraries are ready
+    var preInitTriggered = false;
+    var origCheckReady = checkReady;
+    checkReady = function() {
+      origCheckReady();
+      if (cvReady && tesseractReady && !preInitTriggered && !tesseractWorker && !tesseractWorkerError) {
+        preInitTriggered = true;
+        initTesseractWorker();
+      }
+    };
+
     // Stuck-diagnostic: if loading takes >25s, show what's happening + retry button
     setTimeout(() => {
       if (cvReady && tesseractReady) return;
@@ -482,13 +557,11 @@
       let worker = null;
       const allResults = [];
       try {
-        worker = await Tesseract.createWorker('eng', 1, {
-          logger: m => {
-            if (m.status === 'recognizing text' && typeof m.progress === 'number') {
-              setStatus(`OCR: ${(m.progress*100).toFixed(0)}%`, 'info');
-            }
-          },
-        });
+        // Use pre-initialized worker (saves 6+ MB of downloads per upload)
+        if (!tesseractWorkerReady) {
+          setStatus('OCR worker not yet ready. Pre-warming now (one-time)…', 'info');
+        }
+        worker = await waitForTesseractWorker();
         for (const psm of ['6', '4', '11']) {
           await worker.setParameters({ tessedit_pageseg_mode: psm });
           const { data } = await worker.recognize(resized);
@@ -504,8 +577,8 @@
           };
           allResults.push(result);
         }
-        await worker.terminate();
-        worker = null;
+        // DON'T terminate — keep worker alive for re-runs with different parameters
+        // (terminate would defeat the purpose of pre-init)
 
         // Pick best: highest word count, then highest confidence
         const bestResult = [...allResults].sort((a, b) =>
@@ -565,7 +638,9 @@
         console.error(err);
         verdictEl.textContent = 'OCR failed: ' + err.message;
         verdictEl.className = 'status error';
-        if (worker) try { await worker.terminate(); } catch (_) {}
+        // Don't terminate — but mark worker as needs-reinit so next upload recreates it
+        tesseractWorkerReady = false;
+        // tesseractWorker stays in case user wants to retry same one
       } finally {
         src.delete(); hsv.delete(); whiteMask.delete(); kernel.delete();
         contours.delete(); hier.delete(); cardMat.delete();
