@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>ID Scanner Spike v3.2 — HSV card detect + light preprocess + Tesseract</title>
+  <title>ID Scanner Spike v3.4 — HSV card detect + light preprocess + Tesseract</title>
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
   <link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
   <style>
@@ -76,7 +76,7 @@
   </style>
 </head>
 <body>
-  <div class="version-banner" id="versionBanner">Spike v3.2 — loading libraries…</div>
+  <div class="version-banner" id="versionBanner">Spike v3.4 — loading libraries…</div>
 
   <h1>🪪 ID Scanner Spike v3</h1>
   <p class="subtitle">
@@ -159,7 +159,7 @@
       setStatus(`${name} FAILED to load from CDN. See console / stuck panel for details.`, 'error');
       const banner = document.getElementById('versionBanner');
       banner.classList.add('error');
-      banner.textContent = `Spike v3.2 — ${name} FAILED`;
+      banner.textContent = `Spike v3.4 — ${name} FAILED`;
     }
 
     function updateBanner() {
@@ -167,11 +167,11 @@
       if (loadErrors.length) return; // already in error state
       if (cvReady && tesseractReady) {
         banner.classList.add('ready');
-        banner.textContent = `Spike v3.2 — ready in ${((performance.now()-cvLoadStartedAt)/1000).toFixed(1)}s ✓`;
+        banner.textContent = `Spike v3.4 — ready in ${((performance.now()-cvLoadStartedAt)/1000).toFixed(1)}s ✓`;
       } else if (cvReady) {
-        banner.textContent = `Spike v3.2 — OpenCV loaded, Tesseract loading…`;
+        banner.textContent = `Spike v3.4 — OpenCV loaded, Tesseract loading…`;
       } else if (tesseractReady) {
-        banner.textContent = `Spike v3.2 — Tesseract loaded, OpenCV loading (~10MB)…`;
+        banner.textContent = `Spike v3.4 — Tesseract loaded, OpenCV loading (~10MB)…`;
       }
     }
 
@@ -236,7 +236,9 @@
 
     function waitForTesseractWorker() {
       // If init is in-flight, wait for it. If it failed or worker is broken, retry.
+      // Hard cap: 60s — better to fail loud than hang the upload.
       return new Promise((resolve, reject) => {
+        const start = performance.now();
         const check = () => {
           if (tesseractWorkerReady) return resolve(tesseractWorker);
           if (tesseractWorkerError || tesseractWorker) {
@@ -245,6 +247,9 @@
             // Note: if worker exists but broken, we leave it; new init will overwrite
             initTesseractWorker().then(check);
             return;
+          }
+          if (performance.now() - start > 60000) {
+            return reject(new Error('Tesseract worker init timed out after 60s — check network/CDN'));
           }
           setTimeout(check, 100);
         };
@@ -562,9 +567,14 @@
           setStatus('OCR worker not yet ready. Pre-warming now (one-time)…', 'info');
         }
         worker = await waitForTesseractWorker();
+        // v3.4 FIX: Tesseract.js recognize() accepts canvas/image/URL/blob — NOT cv.Mat.
+        // Pass the canvas (which cv.imshow just populated with the preprocessed pixels).
+        const tesseractInput = preprocessedCanvas;
+        console.log('[spike] OCR input:', tesseractInput.width, 'x', tesseractInput.height, tesseractInput.tagName);
         for (const psm of ['6', '4', '11']) {
           await worker.setParameters({ tessedit_pageseg_mode: psm });
-          const { data } = await worker.recognize(resized);
+          console.log('[spike] PSM', psm, 'recognizing…');
+          const { data } = await worker.recognize(tesseractInput);
           const text = (data.text || '').trim();
           const wordTexts = (data.words || []).map(w => w.text || '').filter(Boolean);
           const result = {
@@ -576,6 +586,7 @@
             wordTexts,
           };
           allResults.push(result);
+          console.log(`[spike] PSM ${psm}: ${result.words} words, ${result.confidence.toFixed(1)}% conf, ${result.chars} chars`);
         }
         // DON'T terminate — keep worker alive for re-runs with different parameters
         // (terminate would defeat the purpose of pre-init)
